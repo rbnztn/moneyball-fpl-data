@@ -1,0 +1,26 @@
+name: Update FPL Market Snapshot
+
+on:
+  schedule:
+    - cron: "15 */2 * * *"  # Updates live market & 1 shared digest every 2 hours
+  workflow_dispatch:
+
+jobs:
+  build-snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - name: Generate Market Snapshot
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python build_snapshot.py
+      - name: Commit updated snapshot
+        run: |
+          git config user.name "moneyball-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add market_snapshot.json
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update market_snapshot.json" && git push)
