@@ -165,6 +165,7 @@ def main():
     elements_out = []
     flagged_for_digest = []
     max_possible_mins = max(90, curr_gw_num * 90)
+    min_reliable_mins = min(270, max(90, curr_gw_num * 30))
 
     for p in bs["elements"]:
         mins = int(p.get("minutes") or 0)
@@ -172,6 +173,7 @@ def main():
         total_pts = int(p.get("total_points") or 0)
         tm = teams[p["team"]]
         ep_1gw = safe_float(p.get("ep_next"), 0.0)
+        form = safe_float(p.get("form"), 0.0)
         next4 = team_fixtures.get(tm, [])
         avg_fdr = sum(x["fdr"] for x in next4) / len(next4) if next4 else 3.0
         fdr_mult = max(0.75, 1.25 - (avg_fdr - 2.0) * 0.12)
@@ -179,22 +181,35 @@ def main():
 
         pts_per_m = round(total_pts / price, 1) if price > 0 else 0.0
         mins_pct = min(100, round((mins / max_possible_mins) * 100))
-        defcon_raw = p.get("defensive_contribution_per_90")
-        if defcon_raw is not None:
-            defcon_90 = round(safe_float(defcon_raw), 1)
-        else:
-            dc_tot = safe_float(p.get("defensive_contribution"), 0.0)
-            defcon_90 = round((dc_tot * 90.0 / mins), 1) if mins > 0 else 0.0
 
-        xgi_90 = round(safe_float(p.get("expected_goal_involvements_per_90"), 0.0), 2)
+        # Suppress noisy small-sample per-90 rates below min_reliable_mins
+        if mins >= min_reliable_mins:
+            defcon_raw = p.get("defensive_contribution_per_90")
+            if defcon_raw is not None:
+                defcon_90 = round(safe_float(defcon_raw), 1)
+            else:
+                dc_tot = safe_float(p.get("defensive_contribution"), 0.0)
+                defcon_90 = round((dc_tot * 90.0 / mins), 1)
+            xgi_90 = round(safe_float(p.get("expected_goal_involvements_per_90"), 0.0), 2)
+        else:
+            defcon_90 = 0.0
+            xgi_90 = 0.0
+
         yellows = int(p.get("yellow_cards") or 0)
         price_pct = round(safe_float(p.get("price_change_percent"), 0.0))
 
-        # Composite Moneyball Score (0-100)
-        raw_mb = (pts_per_m * 3.8) + (defcon_90 * 1.4) + (xgi_90 * 22.0) + (mins_pct * 0.18) + ((3.5 - avg_fdr) * 6.0)
-        if yellows == 4:
-            raw_mb -= 4.0
-        mb_score = max(10, min(99, round(raw_mb)))
+        # Balanced Moneyball Score (0-100) with sample-size gate
+        if mins < min_reliable_mins:
+            mb_score = max(10, min(40, round(15 + (mins_pct * 0.6) + (form * 2.0))))
+        else:
+            dc_contrib = min(defcon_90, 15.0) * 1.15
+            xgi_contrib = min(xgi_90, 1.2) * 28.0
+            raw_mb = (pts_per_m * 2.4) + dc_contrib + xgi_contrib + (form * 2.8) + (mins_pct * 0.15) + ((3.5 - avg_fdr) * 4.5)
+            if yellows == 4:
+                raw_mb -= 4.0
+            if mins_pct < 50:
+                raw_mb *= (0.65 + 0.7 * (mins_pct / 100.0))
+            mb_score = max(15, min(99, round(raw_mb)))
 
         item = {
             "id": p["id"],
@@ -204,7 +219,7 @@ def main():
             "pos": pos_map[p["element_type"]],
             "price": price,
             "total_pts": total_pts,
-            "form": safe_float(p.get("form"), 0.0),
+            "form": form,
             "ep_next": ep_1gw,
             "xpts_4gw": xpts_4gw,
             "pts_per_m": pts_per_m,
@@ -223,10 +238,10 @@ def main():
         }
         elements_out.append(item)
 
-        if item["news"] or yellows == 4 or safe_float(p.get("form")) >= 6.5:
+        if item["news"] or yellows == 4 or form >= 6.5:
             flagged_for_digest.append({
                 "name": item["name"], "team": tm, "news": item["news"],
-                "yellows": yellows, "form": item["form"], "cup": item["cup_overlap"]
+                "yellows": yellows, "form": form, "cup": item["cup_overlap"]
             })
 
     headlines = fetch_headlines()
