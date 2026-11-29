@@ -120,7 +120,6 @@ def compute_turnarounds(gw_fixtures_map: dict[int, list[dict]], teams: dict[int,
     return out
 
 def compute_team_xgc_90(elements: list[dict], teams: dict[int, str]) -> dict[str, float]:
-    """Computes real per-club xGC/90 from FPL GK minutes & expected_goals_conceded."""
     gk_stats = {tm: [0.0, 0] for tm in teams.values()}
     fallback_max = {tm: (0, 1.35) for tm in teams.values()}
 
@@ -150,6 +149,7 @@ def compute_deterministic_xpts(
     p: dict,
     pos: str,
     mins: int,
+    mins_pct: int,
     total_pts: int,
     form: float,
     xgi_90: float,
@@ -158,31 +158,28 @@ def compute_deterministic_xpts(
     team_xgc_90: dict[str, float],
     min_reliable_mins: int,
 ) -> tuple[float, float, float]:
-    """
-    Deterministic Moneyball xPts (1-GW and 4-GW), independent of price and
-    immune to noisy 1-week ep_next spikes or 4-GW zeroing on 1-match bans.
-    Returns (xpts_next, xpts_4gw, opp_xgc_90_next).
-    """
     first_opp = next4[0]["label"].split()[0] if next4 else ""
     opp_xgc_next = team_xgc_90.get(first_opp, 1.35)
 
     if mins <= 0:
         return 0.0, 0.0, opp_xgc_next
 
-    pp90 = min(9.0, (total_pts * 90.0) / mins)
+    pp90 = min(8.5, (total_pts * 90.0) / mins)
     capped_form = min(7.5, max(0.0, form))
     sample_scale = 1.0 if mins >= min_reliable_mins else max(0.25, mins / max(min_reliable_mins, 1))
+    rotation_scale = 1.0 if mins_pct >= 55 else (0.35 + 0.65 * (mins_pct / 55.0))
 
     if pos == "FWD":
-        xpp90 = 2.0 + (xgi_90 * 4.5) + (min(defcon_90, 10.0) * 0.06)
+        bps_upside = 0.65 if xgi_90 >= 0.50 else 0.25
+        xpp90 = 2.0 + (xgi_90 * 5.2) + bps_upside + (min(defcon_90, 10.0) * 0.05)
     elif pos == "MID":
-        xpp90 = 2.0 + (xgi_90 * 4.6) + 0.30 + (min(defcon_90, 12.0) * 0.10)
+        xpp90 = 2.0 + (xgi_90 * 4.5) + 0.30 + (min(defcon_90, 12.0) * 0.08)
     elif pos == "DEF":
         xpp90 = 2.0 + (xgi_90 * 4.5) + 1.25 + (min(defcon_90, 12.0) * 0.13)
     else:  # GK
-        xpp90 = 2.0 + 1.50 + (min(defcon_90, 10.0) * 0.05)
+        xpp90 = 2.0 + 1.85 + (min(defcon_90, 10.0) * 0.05)
 
-    base_xpp = ((0.60 * xpp90) + (0.25 * pp90) + (0.15 * capped_form)) * sample_scale
+    base_xpp = ((0.65 * xpp90) + (0.25 * pp90) + (0.10 * capped_form)) * sample_scale * rotation_scale
 
     chance = p.get("chance_of_playing_next_round")
     news = (p.get("news") or "").lower()
@@ -200,18 +197,13 @@ def compute_deterministic_xpts(
         mult = fdr_scale.get(fdr, 1.0) + (0.05 if is_home else -0.04)
         opp_xgc = team_xgc_90.get(opp, 1.35)
         if pos in ("FWD", "MID"):
-            mult *= max(0.88, min(1.16, opp_xgc / 1.35))
-        else:
-            # Defenders/GKs benefit slightly vs weaker attacks (proxied by FDR)
-            mult *= 1.0
+            mult *= max(0.94, min(1.09, opp_xgc / 1.35))
 
         proj = base_xpp * mult
 
-        # Apply availability/suspension only to affected GW(s)
         if idx == 0 and chance is not None:
             proj *= max(0.0, min(1.0, float(chance) / 100.0))
         elif idx > 0 and chance == 0 and not is_short_ban:
-            # Longer injury without clear return: gently discount later weeks
             proj *= 0.65
 
         gw_xpts_list.append(round(proj, 1))
@@ -319,7 +311,6 @@ def main():
         total_pts = int(p.get("total_points") or 0)
         tm = teams[p["team"]]
         pos = pos_map[p["element_type"]]
-        ep_1gw = safe_float(p.get("ep_next"), 0.0)
         form = safe_float(p.get("form"), 0.0)
         next4 = team_fixtures.get(tm, [])
         avg_fdr = sum(x["fdr"] for x in next4) / len(next4) if next4 else 3.0
@@ -328,7 +319,6 @@ def main():
         pts_per_m = round(total_pts / price, 1) if price > 0 else 0.0
         mins_pct = min(100, round((mins / max_possible_mins) * 100))
 
-        # Suppress noisy small-sample per-90 rates below min_reliable_mins
         if mins >= min_reliable_mins:
             defcon_raw = p.get("defensive_contribution_per_90")
             if defcon_raw is not None:
@@ -342,13 +332,12 @@ def main():
             xgi_90 = 0.0
 
         xpts_next, xpts_4gw, opp_xgc_next = compute_deterministic_xpts(
-            p, pos, mins, total_pts, form, xgi_90, defcon_90, next4, team_xgc_90, min_reliable_mins
+            p, pos, mins, mins_pct, total_pts, form, xgi_90, defcon_90, next4, team_xgc_90, min_reliable_mins
         )
 
         yellows = int(p.get("yellow_cards") or 0)
         price_pct = round(safe_float(p.get("price_change_percent"), 0.0))
 
-        # Value-anchored Moneyball Score (0-100) for Tab 2 Radar
         if mins < min_reliable_mins:
             mb_score = max(10, min(40, round(15 + (mins_pct * 0.6) + (form * 2.0))))
         else:
@@ -377,7 +366,6 @@ def main():
             "price": price,
             "total_pts": total_pts,
             "form": form,
-            "ep_next": ep_1gw,
             "xpts_next": xpts_next,
             "xpts_4gw": xpts_4gw,
             "team_xgc_90": team_xgc_90.get(tm, 1.35),
