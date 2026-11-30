@@ -147,6 +147,7 @@ def compute_team_xgc_90(elements: list[dict], teams: dict[int, str]) -> dict[str
 
 def compute_deterministic_xpts(
     p: dict,
+    tm: str,
     pos: str,
     mins: int,
     mins_pct: int,
@@ -169,15 +170,18 @@ def compute_deterministic_xpts(
     sample_scale = 1.0 if mins >= min_reliable_mins else max(0.25, mins / max(min_reliable_mins, 1))
     rotation_scale = 1.0 if mins_pct >= 55 else (0.35 + 0.65 * (mins_pct / 55.0))
 
+    own_xgc = max(0.75, team_xgc_90.get(tm, 1.35))
+    cs_factor = max(0.70, min(1.45, 1.35 / own_xgc))
+
     if pos == "FWD":
         bps_upside = 0.65 if xgi_90 >= 0.50 else 0.25
         xpp90 = 2.0 + (xgi_90 * 5.2) + bps_upside + (min(defcon_90, 10.0) * 0.05)
     elif pos == "MID":
-        xpp90 = 2.0 + (xgi_90 * 4.5) + 0.30 + (min(defcon_90, 12.0) * 0.08)
+        xpp90 = 2.0 + (xgi_90 * 4.5) + (0.30 * cs_factor) + (min(defcon_90, 12.0) * 0.08)
     elif pos == "DEF":
-        xpp90 = 2.0 + (xgi_90 * 4.5) + 1.25 + (min(defcon_90, 12.0) * 0.13)
+        xpp90 = 2.0 + (xgi_90 * 4.5) + (1.25 * cs_factor) + (min(defcon_90, 12.0) * 0.13)
     else:  # GK
-        xpp90 = 2.0 + 1.85 + (min(defcon_90, 10.0) * 0.05)
+        xpp90 = 2.0 + (1.85 * cs_factor) + (min(defcon_90, 10.0) * 0.05)
 
     base_xpp = ((0.65 * xpp90) + (0.25 * pp90) + (0.10 * capped_form)) * sample_scale * rotation_scale
 
@@ -332,7 +336,7 @@ def main():
             xgi_90 = 0.0
 
         xpts_next, xpts_4gw, opp_xgc_next = compute_deterministic_xpts(
-            p, pos, mins, mins_pct, total_pts, form, xgi_90, defcon_90, next4, team_xgc_90, min_reliable_mins
+            p, tm, pos, mins, mins_pct, total_pts, form, xgi_90, defcon_90, next4, team_xgc_90, min_reliable_mins
         )
 
         yellows = int(p.get("yellow_cards") or 0)
