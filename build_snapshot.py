@@ -412,6 +412,11 @@ def main():
         "current_gw": curr_gw_num,
         "next_gw": next_gw["id"],
         "deadline_utc": next_gw["deadline_time"],
+        "upcoming_events": [
+            {"id": e["id"], "deadline_utc": e["deadline_time"]}
+            for e in events
+            if e["id"] >= next_gw["id"]
+        ][:3],
         "team_xgc_90": team_xgc_90,
         "digest": digest,
         "players": sorted(elements_out, key=lambda x: x["mb_score"], reverse=True),
