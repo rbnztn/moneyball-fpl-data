@@ -270,7 +270,10 @@ def main():
     now_utc = datetime.now(timezone.utc)
     bs = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/", timeout=25, headers=HEADERS).json()
     events = bs["events"]
-    next_gw = next((e for e in events if e.get("is_next")), events[-1])
+    next_gw = next(
+    (e for e in events if datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) > now_utc),
+    events[-1],
+)
     curr_gw = next((e for e in events if e.get("is_current")), None)
     curr_gw_num = curr_gw["id"] if curr_gw else max(1, next_gw["id"] - 1)
     deadline_utc = datetime.fromisoformat(next_gw["deadline_time"].replace("Z", "+00:00"))
