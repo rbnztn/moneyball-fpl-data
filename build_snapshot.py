@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 import requests
@@ -145,7 +146,7 @@ def compute_team_xgc_90(elements: list[dict], teams: dict[int, str]) -> dict[str
             out[tm] = round(fallback_max[tm][1], 2)
     return out
 
-def compute_deterministic_xpts(
+def compute_approach_b_xpts(
     p: dict,
     tm: str,
     pos: str,
@@ -153,43 +154,75 @@ def compute_deterministic_xpts(
     mins_pct: int,
     total_pts: int,
     form: float,
+    xg_90: float,
+    xa_90: float,
     xgi_90: float,
     defcon_90: float,
     next4: list[dict],
     team_xgc_90: dict[str, float],
     min_reliable_mins: int,
-) -> tuple[float, float, float]:
-    first_opp = next4[0]["label"].split()[0] if next4 else ""
+    last_gw_flag: str | None,
+) -> tuple[float, float, float, float]:
+    """
+    Approach B:
+    - Position-specific FPL scoring matrices (xG/xA split + striker BPS,
+      S-curve DefCon threshold probability, venue+FDR P(CS)) converging
+      onto calibrated Expected FPL Points (xpts_next & xpts_4gw).
+    - Plus captain_score = xpts_next + attacking ceiling_bonus so variance/haul
+      upside separates explosive picks without banning defenders outright.
+    Returns (xpts_next, xpts_4gw, opp_xgc_next, captain_score).
+    """
+    first_label = next4[0]["label"] if next4 else ""
+    first_opp = first_label.split()[0] if first_label else ""
+    first_is_home = first_label.endswith(" H")
     opp_xgc_next = team_xgc_90.get(first_opp, 1.35)
 
     if mins <= 0:
-        return 0.0, 0.0, opp_xgc_next
+        return 0.0, 0.0, opp_xgc_next, 0.0
 
+    # Fallback split if xG/xA individual fields are missing
+    if (xg_90 + xa_90) <= 0 and xgi_90 > 0:
+        if pos == "FWD":
+            xg_90, xa_90 = xgi_90 * 0.72, xgi_90 * 0.28
+        elif pos == "MID":
+            xg_90, xa_90 = xgi_90 * 0.48, xgi_90 * 0.52
+        else:
+            xg_90, xa_90 = xgi_90 * 0.30, xgi_90 * 0.70
+
+    # 1. Position-specific attacking + BPS base per 90
+    if pos == "FWD":
+        att_base = (xg_90 * 5.1) + (xa_90 * 3.25)
+    elif pos == "MID":
+        att_base = (xg_90 * 5.0) + (xa_90 * 3.0) + (0.45 * xgi_90)
+    elif pos == "DEF":
+        att_base = (xg_90 * 6.0) + (xa_90 * 3.0) + (0.35 * xgi_90)
+    else:  # GK
+        att_base = 0.0
+
+    # 2. Non-linear S-curve DefCon expectation (+2 pts at threshold: 10 DEF, 12 MID/FWD)
+    if defcon_90 <= 0 or pos == "GK":
+        defcon_pts = 0.0
+    else:
+        threshold = 10.0 if pos == "DEF" else 12.0
+        defcon_pts = 2.0 / (1.0 + math.exp(-(defcon_90 - threshold) * 0.55))
+
+    # 3. Clean-sheet baseline from own team xGC/90
+    own_xgc = max(0.75, team_xgc_90.get(tm, 1.35))
+    team_cs_base = max(0.20, min(0.42, 0.30 * (1.35 / own_xgc)))
+
+    # 4. Sample, rotation, and historical PP90/form anchor
     pp90 = min(8.5, (total_pts * 90.0) / mins)
     capped_form = min(7.5, max(0.0, form))
+    pp_anchor = (0.68 * pp90) + (0.32 * capped_form)
     sample_scale = 1.0 if mins >= min_reliable_mins else max(0.25, mins / max(min_reliable_mins, 1))
     rotation_scale = 1.0 if mins_pct >= 55 else (0.35 + 0.65 * (mins_pct / 55.0))
-
-    own_xgc = max(0.75, team_xgc_90.get(tm, 1.35))
-    cs_factor = max(0.70, min(1.45, 1.35 / own_xgc))
-
-    if pos == "FWD":
-        bps_upside = 0.65 if xgi_90 >= 0.50 else 0.25
-        xpp90 = 2.0 + (xgi_90 * 5.2) + bps_upside + (min(defcon_90, 10.0) * 0.05)
-    elif pos == "MID":
-        xpp90 = 2.0 + (xgi_90 * 4.5) + (0.30 * cs_factor) + (min(defcon_90, 12.0) * 0.08)
-    elif pos == "DEF":
-        xpp90 = 2.0 + (xgi_90 * 4.5) + (1.25 * cs_factor) + (min(defcon_90, 12.0) * 0.13)
-    else:  # GK
-        xpp90 = 2.0 + (1.85 * cs_factor) + (min(defcon_90, 10.0) * 0.05)
-
-    base_xpp = ((0.65 * xpp90) + (0.25 * pp90) + (0.10 * capped_form)) * sample_scale * rotation_scale
 
     chance = p.get("chance_of_playing_next_round")
     news = (p.get("news") or "").lower()
     is_short_ban = ("suspended" in news) and (chance == 0)
 
-    fdr_scale = {1: 1.24, 2: 1.12, 3: 1.00, 4: 0.87, 5: 0.75}
+    att_fdr_map = {1: 1.18, 2: 1.09, 3: 1.00, 4: 0.90, 5: 0.80}
+    cs_fdr_adj_map = {1: 0.11, 2: 0.05, 3: 0.00, 4: -0.07, 5: -0.12}
     gw_xpts_list = []
 
     for idx, fx in enumerate(next4[:4]):
@@ -197,24 +230,52 @@ def compute_deterministic_xpts(
         label = fx.get("label", "")
         opp = label.split()[0] if label else ""
         is_home = label.endswith(" H")
-
-        mult = fdr_scale.get(fdr, 1.0) + (0.05 if is_home else -0.04)
         opp_xgc = team_xgc_90.get(opp, 1.35)
-        if pos in ("FWD", "MID"):
-            mult *= max(0.94, min(1.09, opp_xgc / 1.35))
 
-        proj = base_xpp * mult
+        att_fdr_mult = att_fdr_map.get(fdr, 1.0)
+        att_venue_mult = 1.06 if is_home else 0.95
+        opp_xgc_mult = max(0.86, min(1.20, opp_xgc / 1.35))
+        att_pts = att_base * att_fdr_mult * att_venue_mult * opp_xgc_mult
+
+        p_cs = max(0.08, min(0.55, team_cs_base + cs_fdr_adj_map.get(fdr, 0.0) + (0.06 if is_home else -0.06)))
+        if pos == "DEF":
+            cs_pts = 4.0 * p_cs
+        elif pos == "GK":
+            cs_pts = (4.0 * p_cs) + 0.65
+        elif pos == "MID":
+            cs_pts = 1.0 * p_cs
+        else:
+            cs_pts = 0.0
+
+        model_fx = 2.0 + att_pts + cs_pts + defcon_pts
+        blended_fx = ((0.78 * model_fx) + (0.22 * pp_anchor * (0.95 + 0.05 * att_fdr_mult))) * sample_scale * rotation_scale
 
         if idx == 0 and chance is not None:
-            proj *= max(0.0, min(1.0, float(chance) / 100.0))
+            blended_fx *= max(0.0, min(1.0, float(chance) / 100.0))
         elif idx > 0 and chance == 0 and not is_short_ban:
-            proj *= 0.65
+            blended_fx *= 0.65
 
-        gw_xpts_list.append(round(proj, 1))
+        if last_gw_flag == "benched_fit":
+            blended_fx *= 0.72 if idx == 0 else 0.82
+        elif last_gw_flag == "cameo_gi" and idx == 0:
+            blended_fx *= 0.92
 
-    xpts_next = gw_xpts_list[0] if gw_xpts_list else round(base_xpp, 1)
+        gw_xpts_list.append(round(blended_fx, 1))
+
+    xpts_next = gw_xpts_list[0] if gw_xpts_list else round(2.0 * sample_scale * rotation_scale, 1)
     xpts_4gw = round(sum(gw_xpts_list), 1)
-    return xpts_next, xpts_4gw, opp_xgc_next
+
+    # Approach B Captaincy Ceiling Bonus (attacking haul variance)
+    first_opp_mult = max(0.88, min(1.20, opp_xgc_next / 1.35))
+    first_home_mult = 1.06 if first_is_home else 0.96
+    ceiling_bonus = min(1.5, xgi_90 * 1.40 * first_opp_mult * first_home_mult) * sample_scale * rotation_scale
+    if chance is not None:
+        ceiling_bonus *= max(0.0, min(1.0, float(chance) / 100.0))
+    if last_gw_flag == "benched_fit":
+        ceiling_bonus *= 0.72
+    captain_score = round(xpts_next + ceiling_bonus, 2)
+
+    return xpts_next, xpts_4gw, opp_xgc_next, captain_score
 
 def fetch_headlines(max_items=16) -> list[str]:
     out = []
@@ -271,9 +332,9 @@ def main():
     bs = requests.get("https://fantasy.premierleague.com/api/bootstrap-static/", timeout=25, headers=HEADERS).json()
     events = bs["events"]
     next_gw = next(
-    (e for e in events if datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) > now_utc),
-    events[-1],
-)
+        (e for e in events if datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) > now_utc),
+        events[-1],
+    )
     curr_gw = next((e for e in events if e.get("is_current")), None)
     curr_gw_num = curr_gw["id"] if curr_gw else max(1, next_gw["id"] - 1)
     deadline_utc = datetime.fromisoformat(next_gw["deadline_time"].replace("Z", "+00:00"))
@@ -290,6 +351,28 @@ def main():
             timeout=20,
             headers=HEADERS,
         ).json()
+
+    team_finished_last_gw = set()
+    for f in gw_fixtures_map.get(curr_gw_num, []):
+        if f.get("finished") or f.get("finished_provisional"):
+            team_finished_last_gw.add(teams[f["team_h"]])
+            team_finished_last_gw.add(teams[f["team_a"]])
+
+    last_gw_live = {}
+    try:
+        live_res = requests.get(
+            f"https://fantasy.premierleague.com/api/event/{curr_gw_num}/live/",
+            timeout=20,
+            headers=HEADERS,
+        ).json()
+        for el in live_res.get("elements", []):
+            st = el.get("stats") or {}
+            last_gw_live[el["id"]] = {
+                "mins": int(st.get("minutes") or 0),
+                "gi": int(st.get("goals_scored") or 0) + int(st.get("assists") or 0),
+            }
+    except Exception as e:
+        print("Live GW fetch fallback:", e)
 
     team_fixtures = {t["short_name"]: [] for t in bs["teams"]}
     for gw_id in upcoming_gws:
@@ -333,13 +416,30 @@ def main():
             else:
                 dc_tot = safe_float(p.get("defensive_contribution"), 0.0)
                 defcon_90 = round((dc_tot * 90.0 / mins), 1)
+            xg_90 = round(safe_float(p.get("expected_goals_per_90"), 0.0), 2)
+            xa_90 = round(safe_float(p.get("expected_assists_per_90"), 0.0), 2)
             xgi_90 = round(safe_float(p.get("expected_goal_involvements_per_90"), 0.0), 2)
         else:
             defcon_90 = 0.0
+            xg_90 = 0.0
+            xa_90 = 0.0
             xgi_90 = 0.0
 
-        xpts_next, xpts_4gw, opp_xgc_next = compute_deterministic_xpts(
-            p, tm, pos, mins, mins_pct, total_pts, form, xgi_90, defcon_90, next4, team_xgc_90, min_reliable_mins
+        chance = p.get("chance_of_playing_next_round")
+        is_fit = chance is None or safe_float(chance, 100.0) >= 75.0
+        played_gw = tm in team_finished_last_gw
+        lg = last_gw_live.get(p["id"])
+        last_gw_mins = lg["mins"] if (lg is not None and played_gw) else None
+        last_gw_gi = lg["gi"] if (lg is not None and played_gw) else 0
+
+        if played_gw and lg is not None and is_fit and last_gw_mins < 20:
+            last_gw_flag = "cameo_gi" if last_gw_gi >= 1 else "benched_fit"
+        else:
+            last_gw_flag = None
+
+        xpts_next, xpts_4gw, opp_xgc_next, captain_score = compute_approach_b_xpts(
+            p, tm, pos, mins, mins_pct, total_pts, form, xg_90, xa_90, xgi_90, defcon_90,
+            next4, team_xgc_90, min_reliable_mins, last_gw_flag
         )
 
         yellows = int(p.get("yellow_cards") or 0)
@@ -356,6 +456,8 @@ def main():
             raw_mb = value_contrib + dc_contrib + xgi_contrib + xpts_bonus + (min(form, 7.5) * 1.6) + (mins_pct * 0.12) + fdr_bonus
             if yellows == 4:
                 raw_mb -= 4.0
+            if last_gw_flag == "benched_fit":
+                raw_mb -= 5.0
             if mins_pct < 50:
                 raw_mb *= (0.65 + 0.7 * (mins_pct / 100.0))
             mb_score = max(15, min(99, round(raw_mb)))
@@ -375,6 +477,7 @@ def main():
             "form": form,
             "xpts_next": xpts_next,
             "xpts_4gw": xpts_4gw,
+            "captain_score": captain_score,
             "team_xgc_90": team_xgc_90.get(tm, 1.35),
             "opp_xgc_90": opp_xgc_next,
             "pts_per_m": pts_per_m,
@@ -382,8 +485,11 @@ def main():
             "xgi_90": xgi_90,
             "minutes": mins,
             "mins_pct": mins_pct,
+            "last_gw_mins": last_gw_mins,
+            "last_gw_gi": last_gw_gi,
+            "last_gw_flag": last_gw_flag,
             "yellows": yellows,
-            "chance": p.get("chance_of_playing_next_round"),
+            "chance": chance,
             "news": p.get("news") or "",
             "price_pct": price_pct,
             "selected_by": safe_float(p.get("selected_by_percent"), 0.0),
@@ -397,11 +503,12 @@ def main():
         }
         elements_out.append(item)
 
-        if item["news"] or yellows == 4 or form >= 6.5:
+        if item["news"] or yellows == 4 or form >= 6.5 or last_gw_flag == "benched_fit":
             flagged_for_digest.append({
                 "name": item["name"], "team": tm, "news": item["news"],
                 "yellows": yellows, "form": form, "cup": item["cup_overlap"],
                 "turnaround_hrs": item["min_turnaround_hrs"],
+                "last_gw_flag": last_gw_flag,
             })
 
     headlines = fetch_headlines()
