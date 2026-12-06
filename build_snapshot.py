@@ -56,7 +56,7 @@ def fetch_cups(now_utc: datetime, deadline_utc: datetime, pl_teams: list[dict]):
     digest_lines = []
 
     for slug, label in CUP_COMPETITIONS:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={start_dt}-{end_dt}"
+        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?limit=100&dates={start_dt}-{end_dt}"
         try:
             r = requests.get(url, timeout=15, headers=HEADERS)
             if r.status_code != 200:
