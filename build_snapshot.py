@@ -49,45 +49,54 @@ def match_pl_club(espn_name: str, pl_teams: list[dict]) -> str | None:
     return None
 
 def fetch_cups(now_utc: datetime, deadline_utc: datetime, pl_teams: list[dict]):
-    start_dt = (now_utc - timedelta(days=3)).strftime("%Y%m%d")
-    end_dt = (now_utc + timedelta(days=7)).strftime("%Y%m%d")
     pre_deadline_cups = {t["short_name"]: [] for t in pl_teams}
     recent_cups = {t["short_name"]: [] for t in pl_teams}
     digest_lines = []
+    seen_events = set()
+    sess = requests.Session()
+    sess.headers.update(HEADERS)
 
-    for slug, label in CUP_COMPETITIONS:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?limit=100&dates={start_dt}-{end_dt}"
-        try:
-            r = requests.get(url, timeout=15, headers=HEADERS)
-            if r.status_code != 200:
-                continue
-            for ev in r.json().get("events", []):
-                comp = (ev.get("competitions") or [{}])[0]
-                competitors = comp.get("competitors") or []
-                if len(competitors) != 2:
+    for day_offset in range(-2, 6):
+        day_str = (now_utc + timedelta(days=day_offset)).strftime("%Y%m%d")
+        for slug, label in CUP_COMPETITIONS:
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={day_str}"
+            try:
+                r = sess.get(url, timeout=12)
+                if r.status_code != 200:
                     continue
-                home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
-                away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
-                h_short = match_pl_club(home.get("team", {}).get("displayName", ""), pl_teams)
-                a_short = match_pl_club(away.get("team", {}).get("displayName", ""), pl_teams)
-                if not h_short and not a_short:
-                    continue
-
-                ev_dt = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
-                state = comp.get("status", {}).get("type", {}).get("state", "pre")
-                tag = f"{label} {ev_dt:%a %d %b}"
-                line = f"[{label}] {ev_dt:%a %d %b %H:%M UTC}: {home.get('team',{}).get('displayName','')} vs {away.get('team',{}).get('displayName','')}"
-                digest_lines.append(line)
-
-                for tm in (h_short, a_short):
-                    if not tm:
+                for ev in r.json().get("events", []):
+                    ev_key = f"{slug}:{ev.get('id')}"
+                    if ev_key in seen_events:
                         continue
-                    if state == "pre" and now_utc <= ev_dt < deadline_utc:
-                        pre_deadline_cups[tm].append(label)
-                    elif ev_dt < now_utc:
-                        recent_cups[tm].append(tag)
-        except Exception:
-            continue
+                    seen_events.add(ev_key)
+
+                    comp = (ev.get("competitions") or [{}])[0]
+                    competitors = comp.get("competitors") or []
+                    if len(competitors) != 2:
+                        continue
+                    home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
+                    away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
+                    h_short = match_pl_club(home.get("team", {}).get("displayName", ""), pl_teams)
+                    a_short = match_pl_club(away.get("team", {}).get("displayName", ""), pl_teams)
+                    if not h_short and not a_short:
+                        continue
+
+                    ev_dt = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+                    state = comp.get("status", {}).get("type", {}).get("state", "pre")
+                    tag = f"{label} {ev_dt:%a %d %b}"
+                    line = f"[{label}] {ev_dt:%a %d %b %H:%M UTC}: {home.get('team',{}).get('displayName','')} vs {away.get('team',{}).get('displayName','')}"
+                    digest_lines.append(line)
+
+                    for tm in (h_short, a_short):
+                        if not tm:
+                            continue
+                        if state == "pre" and now_utc <= ev_dt < deadline_utc:
+                            if label not in pre_deadline_cups[tm]:
+                                pre_deadline_cups[tm].append(label)
+                        elif ev_dt < now_utc and tag not in recent_cups[tm]:
+                            recent_cups[tm].append(tag)
+            except Exception:
+                continue
 
     return pre_deadline_cups, recent_cups, digest_lines[:12]
 
