@@ -189,11 +189,10 @@ def compute_approach_b_xpts(
     else:
         att_base = 0.0
 
-    # Compress extreme non-talisman attacking streaks softly toward sustainability
     if not is_talisman and att_base > 2.2:
         att_base = 2.2 + (att_base - 2.2) * 0.72
     elif is_talisman and pos in ("MID", "FWD"):
-        att_base += 0.22  # Penalty / set-piece floor resilience
+        att_base += 0.22
 
     if defcon_90 <= 0 or pos == "GK":
         defcon_pts = 0.0
@@ -214,7 +213,6 @@ def compute_approach_b_xpts(
     news = (p.get("news") or "").lower()
     is_short_ban = ("suspended" in news) and (chance == 0)
 
-    # Talismans hold a firmer floor in FDR 4/5 fixtures; non-talismans swing wider
     if is_talisman:
         att_fdr_map = {1: 1.15, 2: 1.07, 3: 1.00, 4: 0.94, 5: 0.88}
         opp_floor, opp_ceil = 0.92, 1.18
@@ -404,9 +402,24 @@ def main():
         pos = pos_map[p["element_type"]]
         form = safe_float(p.get("form"), 0.0)
         next4 = team_fixtures.get(tm, [])
-        avg_fdr = sum(x["fdr"] for x in next4) / len(next4) if next4 else 3.0
-        fdr_mult = max(0.72, min(1.25, 1.0 + (3.0 - avg_fdr) * 0.18))
 
+        # Blend 55% static FPL FDR + 45% live 2026/27 opponent xGC/90 for attackers
+        if next4:
+            fdr_vals = []
+            for fx in next4:
+                static_fdr = safe_float(fx.get("fdr"), 3.0)
+                if pos in ("MID", "FWD"):
+                    opp_tm = fx["label"].split()[0]
+                    opp_xgc = team_xgc_90.get(opp_tm, 1.35)
+                    live_fdr = max(1.0, min(5.0, 3.0 + (1.35 - opp_xgc) * 2.5))
+                    fdr_vals.append((0.55 * static_fdr) + (0.45 * live_fdr))
+                else:
+                    fdr_vals.append(static_fdr)
+            avg_fdr = sum(fdr_vals) / len(fdr_vals)
+        else:
+            avg_fdr = 3.0
+
+        fdr_mult = max(0.72, min(1.25, 1.0 + (3.0 - avg_fdr) * 0.18))
         pts_per_m = round(total_pts / price, 1) if price > 0 else 0.0
         mins_pct = min(100, round((mins / max_possible_mins) * 100))
 
@@ -426,7 +439,6 @@ def main():
             xa_90 = 0.0
             xgi_90 = 0.0
 
-        # Silent deterministic Talisman detection (no UI badge)
         pen_taker = p.get("penalties_order") == 1
         bps_90 = (safe_float(p.get("bps"), 0.0) * 90.0 / mins) if mins > 0 else 0.0
         ict_90 = (safe_float(p.get("ict_index"), 0.0) * 90.0 / mins) if mins > 0 else 0.0
@@ -453,17 +465,17 @@ def main():
         yellows = int(p.get("yellow_cards") or 0)
         price_pct = round(safe_float(p.get("price_change_percent"), 0.0))
 
-        # Rebalanced Moneyball Score (0-99): trims Pts/£m bias, sharpens FDR for non-talismans
+        # Compressed Moneyball Score (0-99): eliminates xGI triple-counting & top-end inflation
         if mins < min_reliable_mins:
             mb_score = max(10, min(40, round(15 + (mins_pct * 0.6) + (form * 2.0))))
         else:
             dc_contrib = min(defcon_90, 10.0) * 0.75 * fdr_mult
-            xgi_contrib = min(xgi_90, 1.2) * 32.0 * fdr_mult
+            xgi_contrib = min(xgi_90, 1.2) * 25.0 * fdr_mult
             value_contrib = min(pts_per_m, 12.5) * 1.40 * (0.65 + 0.35 * fdr_mult)
             fdr_weight = 4.5 if is_talisman else 10.5
             fdr_bonus = (3.0 - avg_fdr) * fdr_weight
             xpts_bonus = min(xpts_4gw, 30.0) * 0.85
-            talisman_bonus = 6.0 if is_talisman else 0.0
+            talisman_bonus = 7.0 if is_talisman else 0.0
             raw_mb = (
                 value_contrib
                 + dc_contrib
@@ -480,6 +492,8 @@ def main():
                 raw_mb -= 5.0
             if mins_pct < 50:
                 raw_mb *= (0.65 + 0.7 * (mins_pct / 100.0))
+            if raw_mb > 82.0:
+                raw_mb = 82.0 + (raw_mb - 82.0) * 0.70
             mb_score = max(15, min(99, round(raw_mb)))
 
         cup_overlap = pre_cups.get(tm, [])
