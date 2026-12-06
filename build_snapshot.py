@@ -162,16 +162,8 @@ def compute_approach_b_xpts(
     team_xgc_90: dict[str, float],
     min_reliable_mins: int,
     last_gw_flag: str | None,
+    is_talisman: bool,
 ) -> tuple[float, float, float, float]:
-    """
-    Approach B:
-    - Position-specific FPL scoring matrices (xG/xA split + striker BPS,
-      S-curve DefCon threshold probability, venue+FDR P(CS)) converging
-      onto calibrated Expected FPL Points (xpts_next & xpts_4gw).
-    - Plus captain_score = xpts_next + attacking ceiling_bonus so variance/haul
-      upside separates explosive picks without banning defenders outright.
-    Returns (xpts_next, xpts_4gw, opp_xgc_next, captain_score).
-    """
     first_label = next4[0]["label"] if next4 else ""
     first_opp = first_label.split()[0] if first_label else ""
     first_is_home = first_label.endswith(" H")
@@ -180,7 +172,6 @@ def compute_approach_b_xpts(
     if mins <= 0:
         return 0.0, 0.0, opp_xgc_next, 0.0
 
-    # Fallback split if xG/xA individual fields are missing
     if (xg_90 + xa_90) <= 0 and xgi_90 > 0:
         if pos == "FWD":
             xg_90, xa_90 = xgi_90 * 0.72, xgi_90 * 0.28
@@ -189,28 +180,30 @@ def compute_approach_b_xpts(
         else:
             xg_90, xa_90 = xgi_90 * 0.30, xgi_90 * 0.70
 
-    # 1. Position-specific attacking + BPS base per 90
     if pos == "FWD":
         att_base = (xg_90 * 5.1) + (xa_90 * 3.25)
     elif pos == "MID":
         att_base = (xg_90 * 5.0) + (xa_90 * 3.0) + (0.45 * xgi_90)
     elif pos == "DEF":
         att_base = (xg_90 * 6.0) + (xa_90 * 3.0) + (0.35 * xgi_90)
-    else:  # GK
+    else:
         att_base = 0.0
 
-    # 2. Non-linear S-curve DefCon expectation (+2 pts at threshold: 10 DEF, 12 MID/FWD)
+    # Compress extreme non-talisman attacking streaks softly toward sustainability
+    if not is_talisman and att_base > 2.2:
+        att_base = 2.2 + (att_base - 2.2) * 0.72
+    elif is_talisman and pos in ("MID", "FWD"):
+        att_base += 0.22  # Penalty / set-piece floor resilience
+
     if defcon_90 <= 0 or pos == "GK":
         defcon_pts = 0.0
     else:
         threshold = 10.0 if pos == "DEF" else 12.0
         defcon_pts = 2.0 / (1.0 + math.exp(-(defcon_90 - threshold) * 0.55))
 
-    # 3. Clean-sheet baseline from own team xGC/90
     own_xgc = max(0.75, team_xgc_90.get(tm, 1.35))
     team_cs_base = max(0.20, min(0.42, 0.30 * (1.35 / own_xgc)))
 
-    # 4. Sample, rotation, and historical PP90/form anchor
     pp90 = min(8.5, (total_pts * 90.0) / mins)
     capped_form = min(7.5, max(0.0, form))
     pp_anchor = (0.68 * pp90) + (0.32 * capped_form)
@@ -221,7 +214,14 @@ def compute_approach_b_xpts(
     news = (p.get("news") or "").lower()
     is_short_ban = ("suspended" in news) and (chance == 0)
 
-    att_fdr_map = {1: 1.18, 2: 1.09, 3: 1.00, 4: 0.90, 5: 0.80}
+    # Talismans hold a firmer floor in FDR 4/5 fixtures; non-talismans swing wider
+    if is_talisman:
+        att_fdr_map = {1: 1.15, 2: 1.07, 3: 1.00, 4: 0.94, 5: 0.88}
+        opp_floor, opp_ceil = 0.92, 1.18
+    else:
+        att_fdr_map = {1: 1.22, 2: 1.11, 3: 1.00, 4: 0.85, 5: 0.72}
+        opp_floor, opp_ceil = 0.84, 1.22
+
     cs_fdr_adj_map = {1: 0.11, 2: 0.05, 3: 0.00, 4: -0.07, 5: -0.12}
     gw_xpts_list = []
 
@@ -234,7 +234,7 @@ def compute_approach_b_xpts(
 
         att_fdr_mult = att_fdr_map.get(fdr, 1.0)
         att_venue_mult = 1.06 if is_home else 0.95
-        opp_xgc_mult = max(0.86, min(1.20, opp_xgc / 1.35))
+        opp_xgc_mult = max(opp_floor, min(opp_ceil, opp_xgc / 1.35))
         att_pts = att_base * att_fdr_mult * att_venue_mult * opp_xgc_mult
 
         p_cs = max(0.08, min(0.55, team_cs_base + cs_fdr_adj_map.get(fdr, 0.0) + (0.06 if is_home else -0.06)))
@@ -265,10 +265,11 @@ def compute_approach_b_xpts(
     xpts_next = gw_xpts_list[0] if gw_xpts_list else round(2.0 * sample_scale * rotation_scale, 1)
     xpts_4gw = round(sum(gw_xpts_list), 1)
 
-    # Approach B Captaincy Ceiling Bonus (attacking haul variance)
-    first_opp_mult = max(0.88, min(1.20, opp_xgc_next / 1.35))
+    first_opp_mult = max(opp_floor, min(opp_ceil, opp_xgc_next / 1.35))
     first_home_mult = 1.06 if first_is_home else 0.96
     ceiling_bonus = min(1.5, xgi_90 * 1.40 * first_opp_mult * first_home_mult) * sample_scale * rotation_scale
+    if is_talisman:
+        ceiling_bonus = min(1.6, ceiling_bonus + 0.20)
     if chance is not None:
         ceiling_bonus *= max(0.0, min(1.0, float(chance) / 100.0))
     if last_gw_flag == "benched_fit":
@@ -404,7 +405,7 @@ def main():
         form = safe_float(p.get("form"), 0.0)
         next4 = team_fixtures.get(tm, [])
         avg_fdr = sum(x["fdr"] for x in next4) / len(next4) if next4 else 3.0
-        fdr_mult = max(0.75, min(1.22, 1.0 + (3.0 - avg_fdr) * 0.16))
+        fdr_mult = max(0.72, min(1.25, 1.0 + (3.0 - avg_fdr) * 0.18))
 
         pts_per_m = round(total_pts / price, 1) if price > 0 else 0.0
         mins_pct = min(100, round((mins / max_possible_mins) * 100))
@@ -425,6 +426,13 @@ def main():
             xa_90 = 0.0
             xgi_90 = 0.0
 
+        # Silent deterministic Talisman detection (no UI badge)
+        pen_taker = p.get("penalties_order") == 1
+        bps_90 = (safe_float(p.get("bps"), 0.0) * 90.0 / mins) if mins > 0 else 0.0
+        ict_90 = (safe_float(p.get("ict_index"), 0.0) * 90.0 / mins) if mins > 0 else 0.0
+        talisman_signals = int(pen_taker) + int(xgi_90 >= 0.55 or ict_90 >= 7.5) + int(price >= 9.0 or bps_90 >= 22.0)
+        is_talisman = (mins >= 540) and (mins_pct >= 70) and (talisman_signals >= 2) and (pen_taker or price >= 9.0)
+
         chance = p.get("chance_of_playing_next_round")
         is_fit = chance is None or safe_float(chance, 100.0) >= 75.0
         played_gw = tm in team_finished_last_gw
@@ -439,21 +447,33 @@ def main():
 
         xpts_next, xpts_4gw, opp_xgc_next, captain_score = compute_approach_b_xpts(
             p, tm, pos, mins, mins_pct, total_pts, form, xg_90, xa_90, xgi_90, defcon_90,
-            next4, team_xgc_90, min_reliable_mins, last_gw_flag
+            next4, team_xgc_90, min_reliable_mins, last_gw_flag, is_talisman
         )
 
         yellows = int(p.get("yellow_cards") or 0)
         price_pct = round(safe_float(p.get("price_change_percent"), 0.0))
 
+        # Rebalanced Moneyball Score (0-99): trims Pts/£m bias, sharpens FDR for non-talismans
         if mins < min_reliable_mins:
             mb_score = max(10, min(40, round(15 + (mins_pct * 0.6) + (form * 2.0))))
         else:
-            dc_contrib = min(defcon_90, 10.0) * 0.78 * fdr_mult
-            xgi_contrib = min(xgi_90, 1.2) * 35.0 * fdr_mult
-            value_contrib = min(pts_per_m, 13.5) * 1.9 * (0.65 + 0.35 * fdr_mult)
-            fdr_bonus = (3.0 - avg_fdr) * 6.5
-            xpts_bonus = min(xpts_4gw, 28.0) * 0.55
-            raw_mb = value_contrib + dc_contrib + xgi_contrib + xpts_bonus + (min(form, 7.5) * 1.6) + (mins_pct * 0.12) + fdr_bonus
+            dc_contrib = min(defcon_90, 10.0) * 0.75 * fdr_mult
+            xgi_contrib = min(xgi_90, 1.2) * 32.0 * fdr_mult
+            value_contrib = min(pts_per_m, 12.5) * 1.40 * (0.65 + 0.35 * fdr_mult)
+            fdr_weight = 4.5 if is_talisman else 10.5
+            fdr_bonus = (3.0 - avg_fdr) * fdr_weight
+            xpts_bonus = min(xpts_4gw, 30.0) * 0.85
+            talisman_bonus = 6.0 if is_talisman else 0.0
+            raw_mb = (
+                value_contrib
+                + dc_contrib
+                + xgi_contrib
+                + xpts_bonus
+                + talisman_bonus
+                + (min(form, 7.5) * 1.4)
+                + (mins_pct * 0.12)
+                + fdr_bonus
+            )
             if yellows == 4:
                 raw_mb -= 4.0
             if last_gw_flag == "benched_fit":
